@@ -1,0 +1,75 @@
+# Builds garmin.mcpb and publishes it as a GitHub release.
+#
+# Trigger: push a version tag that matches manifest.json, e.g.
+#   git tag v1.1.0
+#   git push origin v1.1.0
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, e.g. v1.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Check tag matches manifest.json and pyproject.toml
+        run: |
+          manifest=$(jq -r .version manifest.json)
+          pyproject=$(grep -m1 '^version' pyproject.toml | cut -d'"' -f2)
+          echo "tag=$TAG manifest=$manifest pyproject=$pyproject"
+          if [ "v$manifest" != "$TAG" ] || [ "$manifest" != "$pyproject" ]; then
+            echo "::error::Tag $TAG must equal v<version> in manifest.json ($manifest) and pyproject.toml ($pyproject)"
+            exit 1
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Smoke test (server starts, tools and prompts load)
+        run: |
+          pip install -r requirements.txt
+          python - <<'EOF'
+          import asyncio, garmin_mcp
+          async def main():
+              tools = await garmin_mcp.mcp.list_tools()
+              prompts = await garmin_mcp.mcp.list_prompts()
+              print(f"{len(tools)} tools, {len(prompts)} prompts")
+              assert len(tools) >= 20 and len(prompts) >= 1
+          asyncio.run(main())
+          EOF
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build garmin.mcpb
+        run: |
+          mkdir -p dist
+          npx -y @anthropic-ai/mcpb validate manifest.json
+          npx -y @anthropic-ai/mcpb pack . dist/garmin.mcpb
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/garmin.mcpb --clobber
+          else
+            gh release create "$TAG" dist/garmin.mcpb --title "$TAG" --generate-notes
+          fi

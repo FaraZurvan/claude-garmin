@@ -441,6 +441,18 @@ The server runs **only locally** on your PC, over stdio. No Garmin data leaves y
 
 ---
 
+## Releasing a new version (maintainers)
+
+Every version gets a git tag `vX.Y.Z`. Pushing the tag starts the GitHub Action [`release.yml`](.github/workflows/release.yml), which checks that the tag matches the version in `manifest.json` / `pyproject.toml`, runs a smoke test, builds `garmin.mcpb` and publishes it as a GitHub release.
+
+```powershell
+.\release.ps1 -Version 1.2.0 -Push
+```
+
+`release.ps1` sets the version in both files, commits, creates the tag and (with `-Push`) pushes commit and tag. Without `-Push` everything stays local. A release can be rebuilt later from the **Actions** tab (*Release → Run workflow*, enter the tag).
+
+---
+
 ## Contributing
 
 Issues and pull requests welcome. Areas of interest:
