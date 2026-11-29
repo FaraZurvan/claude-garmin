@@ -35,7 +35,7 @@ No PowerShell, no Python setup, no config files.
 
 > The extension uses Claude Desktop's Python runtime (`uv`), which downloads Python and the dependencies on first start — the first start can take a minute. If Claude Desktop reports that `uv` is missing, install it once with `winget install astral-sh.uv` and restart Claude Desktop.
 
-To build the bundle yourself: `.\build_mcpb.ps1` (needs Node.js) → `dist\garmin.mcpb`.
+*For developers only:* `build_mcpb.ps1` is **not** an installer — it builds the `garmin.mcpb` file that is then uploaded to a GitHub release (needs Node.js; output: `dist\garmin.mcpb`).
 
 ---
 
@@ -87,6 +87,7 @@ In short: if you don't open Claude Desktop, nothing is running.
    - Ask whether **MFA (2FA)** is enabled: if yes, it warns you to have your authenticator app ready before triggering the login prompt
    - Run a one-time Garmin login (caches the OAuth token in `~/.garminconnect/`, auto-refreshed for months)
    - Detect whether you have Claude Desktop **Microsoft Store** or **classic** and write the config to the correct path (smart merge if you already have other MCP servers configured)
+   - Copy the Claude Code command **`/activities`** to `~\.claude\commands\`, so it works in every Claude Code session (an existing, different copy is backed up as `activities.md.bak`)
 4. Open Claude Desktop and try: *"How's my recovery today?"*
 
 To re-configure later (change password, re-login after the tokens expired — asks for email and password again):
@@ -407,6 +408,7 @@ The script asks for confirmation and then removes:
 - Garmin tokens in `~/.garminconnect/`
 - the `.venv` virtualenv
 - the `.env` file with your credentials
+- the `/activities` command in `~\.claude\commands\` (only if you haven't edited it)
 
 It **does NOT touch** Python, Claude Desktop, or the project source files.
 
@@ -415,6 +417,7 @@ Optional flags:
 .\uninstall.bat -KeepTokens   # keep the Garmin tokens
 .\uninstall.bat -KeepEnv      # keep the .env credentials
 .\uninstall.bat -KeepVenv     # keep the virtualenv
+.\uninstall.bat -KeepCommands # keep the /activities command
 .\uninstall.bat -Force        # skip the confirmation prompt
 ```
 

@@ -42,6 +42,7 @@ function Write-Ok([string]$msg)   { Write-Host "    [OK]  $msg" -ForegroundColor
 function Write-Info([string]$msg) { Write-Host "    [..]  $msg" -ForegroundColor Gray }
 function Write-Warn2([string]$msg){ Write-Host "    [!]   $msg" -ForegroundColor Yellow }
 function Write-Err2([string]$msg) { Write-Host "    [ERR] $msg" -ForegroundColor Red }
+function Get-NormalizedText([string]$path) { (Get-Content -Raw -Encoding UTF8 $path) -replace "`r`n", "`n" }
 
 function Find-Python {
     # Look for a real Python 3.11+, excluding the Microsoft Store shim
@@ -126,7 +127,7 @@ Write-Host ""
 # ----------------------------------------------------------------------------
 # 1. Python
 # ----------------------------------------------------------------------------
-Write-Step "1/7  Check Python 3.11+"
+Write-Step "1/8  Check Python 3.11+"
 $py = Find-Python
 if (-not $py) {
     if ($SkipPythonInstall) {
@@ -151,7 +152,7 @@ Write-Ok "$($py.Version) - $($py.Exe)"
 # ----------------------------------------------------------------------------
 # 2. Claude Desktop
 # ----------------------------------------------------------------------------
-Write-Step "2/7  Check Claude Desktop"
+Write-Step "2/8  Check Claude Desktop"
 $claudeInstalled = $false
 try {
     $list = & winget list --name "Claude" 2>$null
@@ -177,7 +178,7 @@ if (-not $claudeInstalled) {
 # ----------------------------------------------------------------------------
 # 3. Virtualenv
 # ----------------------------------------------------------------------------
-Write-Step "3/7  Virtualenv .venv"
+Write-Step "3/8  Virtualenv .venv"
 $venvDir    = Join-Path $ProjectDir ".venv"
 $venvPython = Join-Path $venvDir "Scripts\python.exe"
 if (Test-Path $venvPython) {
@@ -194,7 +195,7 @@ if (Test-Path $venvPython) {
 # ----------------------------------------------------------------------------
 # 4. Dependencies
 # ----------------------------------------------------------------------------
-Write-Step "4/7  Installing dependencies (~30-60s)"
+Write-Step "4/8  Installing dependencies (~30-60s)"
 $reqFile = Join-Path $ProjectDir "requirements.txt"
 if (-not (Test-Path $reqFile)) {
     Write-Err2 "requirements.txt not found in $ProjectDir"
@@ -215,7 +216,7 @@ if ($installed) { Write-Ok ($installed.Line.Trim()) } else { Write-Ok "Dependenc
 # ----------------------------------------------------------------------------
 # 5. Garmin credentials (.env)
 # ----------------------------------------------------------------------------
-Write-Step "5/7  Garmin credentials (.env)"
+Write-Step "5/8  Garmin credentials (.env)"
 $envFile = Join-Path $ProjectDir ".env"
 $needCreds = (-not (Test-Path $envFile)) -or $Reconfigure
 if ($needCreds) {
@@ -285,7 +286,7 @@ if ($needCreds) {
 # ----------------------------------------------------------------------------
 # 6. Garmin login
 # ----------------------------------------------------------------------------
-Write-Step "6/7  One-time Garmin login"
+Write-Step "6/8  One-time Garmin login"
 $tokenDir = Join-Path $HOME ".garminconnect"
 if ($SkipGarminLogin) {
     Write-Warn2 "Login skipped (SkipGarminLogin flag)"
@@ -324,7 +325,7 @@ if ($SkipGarminLogin) {
 # ----------------------------------------------------------------------------
 # 7. Claude Desktop config
 # ----------------------------------------------------------------------------
-Write-Step "7/7  Claude Desktop configuration"
+Write-Step "7/8  Claude Desktop configuration"
 $cc = Find-ClaudeConfigPath
 $claudeCfg = $cc.Path
 $claudeDir = Split-Path $claudeCfg
@@ -379,6 +380,35 @@ $json = $cfg | ConvertTo-Json -Depth 10
 Write-Ok "Config written"
 
 # ----------------------------------------------------------------------------
+# 8. Claude Code slash commands (e.g. /activities)
+# ----------------------------------------------------------------------------
+# Copies .claude\commands\*.md to the user-level commands folder so the
+# commands work in every Claude Code session, not only inside this repo.
+# A user-modified copy is kept as <name>.md.bak before it is replaced.
+Write-Step "8/8  Claude Code commands (/activities, ...)"
+$cmdSrc = Join-Path $ProjectDir ".claude\commands"
+$cmdDst = Join-Path $HOME ".claude\commands"
+if (-not (Test-Path $cmdSrc)) {
+    Write-Info "No commands in this project - skipped"
+} else {
+    New-Item -ItemType Directory -Force $cmdDst | Out-Null
+    foreach ($f in Get-ChildItem $cmdSrc -Filter *.md) {
+        $target = Join-Path $cmdDst $f.Name
+        $slash = "/" + $f.BaseName
+        if (Test-Path $target) {
+            if ((Get-NormalizedText $target) -eq (Get-NormalizedText $f.FullName)) {
+                Write-Ok "$slash already up to date"
+                continue
+            }
+            Copy-Item $target "$target.bak" -Force
+            Write-Info "Existing $slash differed - backup saved as $($f.Name).bak"
+        }
+        Copy-Item $f.FullName $target -Force
+        Write-Ok "$slash installed in $cmdDst"
+    }
+}
+
+# ----------------------------------------------------------------------------
 # Done
 # ----------------------------------------------------------------------------
 Write-Host ""
@@ -391,6 +421,7 @@ Write-Host "  1. Fully close Claude Desktop (also from the tray icon) if it was 
 Write-Host "  2. Open it from the Start menu"
 Write-Host "  3. Look for the 'garmin' connector under Connectors / Tools"
 Write-Host "  4. Try: 'How's my recovery today?'"
+Write-Host "  5. In Claude Code (new session): /activities  or  /activities 1.12.2025"
 Write-Host ""
 Write-Host "Test the tools directly (without Claude Desktop):"
 Write-Host "  .\.venv\Scripts\python.exe test_tools.py"

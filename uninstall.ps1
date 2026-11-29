@@ -17,6 +17,7 @@
 .PARAMETER KeepEnv      Keep the .env (useful if you plan to reinstall later).
 .PARAMETER KeepTokens   Keep the Garmin tokens in ~/.garminconnect/.
 .PARAMETER KeepVenv     Keep the .venv virtualenv.
+.PARAMETER KeepCommands Keep the Claude Code commands (/activities) in ~/.claude/commands/.
 .PARAMETER Force        Don't prompt for confirmation.
 #>
 [CmdletBinding()]
@@ -24,6 +25,7 @@ param(
     [switch]$KeepEnv,
     [switch]$KeepTokens,
     [switch]$KeepVenv,
+    [switch]$KeepCommands,
     [switch]$Force
 )
 
@@ -36,6 +38,7 @@ function Write-Ok([string]$msg)   { Write-Host "    [OK]  $msg" -ForegroundColor
 function Write-Skip([string]$msg) { Write-Host "    [--]  $msg" -ForegroundColor Gray }
 function Write-Warn2([string]$msg){ Write-Host "    [!]   $msg" -ForegroundColor Yellow }
 function Write-Err2([string]$msg) { Write-Host "    [ERR] $msg" -ForegroundColor Red }
+function Get-NormalizedText([string]$path) { (Get-Content -Raw -Encoding UTF8 $path) -replace "`r`n", "`n" }
 
 function Get-AllClaudeConfigPaths {
     $paths = @()
@@ -62,6 +65,7 @@ Write-Host "  - the 'garmin' entry from Claude Desktop config(s)"
 if (-not $KeepTokens) { Write-Host "  - Garmin tokens at $HOME\.garminconnect\" } else { Write-Host "  - (tokens kept)" -ForegroundColor Gray }
 if (-not $KeepEnv)    { Write-Host "  - .env (credentials) in $ProjectDir" }     else { Write-Host "  - (.env kept)" -ForegroundColor Gray }
 if (-not $KeepVenv)   { Write-Host "  - virtualenv .venv in $ProjectDir" }       else { Write-Host "  - (.venv kept)" -ForegroundColor Gray }
+if (-not $KeepCommands) { Write-Host "  - Claude Code commands from this project (/activities) in $HOME\.claude\commands\ (only unmodified copies)" } else { Write-Host "  - (commands kept)" -ForegroundColor Gray }
 Write-Host ""
 Write-Host "Will NOT remove: Python, Claude Desktop, or the project source files." -ForegroundColor Gray
 Write-Host ""
@@ -176,7 +180,34 @@ if ($KeepVenv) {
 }
 
 # ----------------------------------------------------------------------------
-# 5. __pycache__ (silent cleanup, no message)
+# 5. Claude Code commands installed by install.ps1
+# ----------------------------------------------------------------------------
+# Only copies identical to this project's version are removed, so a command
+# the user edited by hand is never lost.
+Write-Step "Claude Code commands"
+$cmdSrc = Join-Path $ProjectDir ".claude\commands"
+$cmdDst = Join-Path $HOME ".claude\commands"
+if ($KeepCommands) {
+    Write-Skip "skipped (-KeepCommands)"
+} elseif (-not (Test-Path $cmdSrc)) {
+    Write-Skip "Not present"
+} else {
+    foreach ($f in Get-ChildItem $cmdSrc -Filter *.md) {
+        $target = Join-Path $cmdDst $f.Name
+        $slash = "/" + $f.BaseName
+        if (-not (Test-Path $target)) {
+            Write-Skip "$slash not installed"
+        } elseif ((Get-NormalizedText $target) -eq (Get-NormalizedText $f.FullName)) {
+            Remove-Item -Force $target
+            Write-Ok "Removed $slash"
+        } else {
+            Write-Warn2 "$slash was modified by you - kept: $target"
+        }
+    }
+}
+
+# ----------------------------------------------------------------------------
+# 6. __pycache__ (silent cleanup, no message)
 # ----------------------------------------------------------------------------
 $pycache = Join-Path $ProjectDir "__pycache__"
 if (Test-Path $pycache) {
