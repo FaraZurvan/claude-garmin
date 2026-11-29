@@ -1,0 +1,54 @@
+{
+  "manifest_version": "0.4",
+  "name": "garmin",
+  "display_name": "Garmin Connect",
+  "version": "1.1.0",
+  "description": "Chat with Claude about your real Garmin data: recovery, training load, activities, fitness and plans.",
+  "long_description": "Brings your Garmin Connect data into Claude Desktop. After installing, ask Claude \"Connect me to Garmin\": a login page opens in your browser (your password is only sent to Garmin and never stored or typed into the chat). Then pick a ready-made prompt from the + menu, e.g. *Recovery today*, *Weekly review* or *Activities since date*.",
+  "author": {
+    "name": "claude-garmin contributors"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/FaraZurvan/claude-garmin"
+  },
+  "homepage": "https://github.com/FaraZurvan/claude-garmin",
+  "support": "https://github.com/FaraZurvan/claude-garmin/issues",
+  "license": "MIT",
+  "keywords": ["garmin", "fitness", "training", "running", "cycling", "triathlon"],
+  "privacy_policies": ["https://www.garmin.com/en-US/privacy/connect/"],
+  "server": {
+    "type": "uv",
+    "entry_point": "garmin_mcp.py",
+    "mcp_config": {
+      "command": "uv",
+      "args": ["run", "--directory", "${__dirname}", "garmin_mcp.py"],
+      "env": {
+        "GARMIN_EMAIL": "${user_config.garmin_email}",
+        "GARMIN_LANGUAGE": "${user_config.language}"
+      }
+    }
+  },
+  "user_config": {
+    "garmin_email": {
+      "type": "string",
+      "title": "Garmin email (optional)",
+      "description": "Pre-fills the browser login page. You can leave it empty.",
+      "required": false
+    },
+    "language": {
+      "type": "string",
+      "title": "Answer language (optional)",
+      "description": "Language for the ready-made prompts, e.g. Deutsch or English. Empty = your usual language.",
+      "required": false
+    }
+  },
+  "tools_generated": true,
+  "prompts_generated": true,
+  "compatibility": {
+    "platforms": ["win32", "darwin", "linux"],
+    "runtimes": {
+      "python": ">=3.11"
+    }
+  }
+}

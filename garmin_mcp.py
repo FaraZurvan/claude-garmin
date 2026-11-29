@@ -16,13 +16,25 @@ Two run modes:
         Connect and caches OAuth tokens in ~/.garminconnect/.
         Handles MFA via input prompt. Run once before adding the server
         to Claude Desktop.
+
+Beginners do not need the terminal at all: the `garmin_login` tool opens a
+small login page in the browser (served on 127.0.0.1 only). Email, password
+and MFA code are typed there, never into the chat, and the password is
+never written to disk.
 """
 from __future__ import annotations
 
+import html
 import logging
 import os
+import secrets
 import sys
+import threading
+import time
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
 from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
@@ -67,6 +79,13 @@ _TOKEN_CACHE_FILES = ("garmin_tokens.json", "oauth1_token.json", "oauth2_token.j
 # authentication. Matched by name to avoid eager-importing garminconnect
 # at module top (keeps server startup light).
 _AUTH_ERROR_NAMES = {"GarminConnectAuthenticationError"}
+
+# Appended to every login-related error so Claude knows the next step.
+_RELOGIN_HINT = (
+    "To fix it, call the `garmin_login` tool: it opens a Garmin login page "
+    "in the user's browser (no terminal needed). Terminal alternative: "
+    "`python garmin_mcp.py login`."
+)
 
 
 def _token_cache_present() -> bool:
@@ -124,9 +143,8 @@ def _build_client(allow_interactive_mfa: bool) -> Any:
             password = getpass.getpass("Garmin password: ")
     if not password and not _token_cache_present():
         raise RuntimeError(
-            "No cached Garmin tokens and no GARMIN_PASSWORD set. "
-            "Run 'install.bat -Reconfigure' (or 'python garmin_mcp.py login') "
-            "to log in again."
+            "Not logged in to Garmin yet (no cached tokens). "
+            + _RELOGIN_HINT
         )
     return Garmin(
         email=email or None,
@@ -156,8 +174,7 @@ def _login_with_recovery(allow_interactive_mfa: bool) -> Any:
             # No password to fall back on: keep the cache (it may still be
             # recoverable) and tell the user how to re-login instead.
             raise RuntimeError(
-                "Garmin tokens were rejected and no GARMIN_PASSWORD is set. "
-                "Run 'install.bat -Reconfigure' to log in again."
+                "The saved Garmin login has expired. " + _RELOGIN_HINT
             ) from e
         log.warning(
             "Cached Garmin tokens rejected (%s); clearing cache and "
@@ -193,22 +210,357 @@ def _get_client() -> Any:
         # inspecting the exception class name (avoids eager-importing
         # garminconnect just for the isinstance check).
         cls_name = type(e).__name__
+        if isinstance(e, RuntimeError) and _RELOGIN_HINT in str(e):
+            raise
         if cls_name in _AUTH_ERROR_NAMES:
             raise RuntimeError(
-                "Garmin authentication failed - your email or password "
-                "in .env is wrong. Edit .env and run: "
-                "`python garmin_mcp.py login` "
-                f"(or use install.bat -Reconfigure). Original error: {e}"
+                "Garmin rejected the login (email/password wrong or the "
+                f"saved login expired). {_RELOGIN_HINT} Original error: {e}"
             ) from e
         raise RuntimeError(
-            "Garmin login failed - cached tokens are likely missing or "
-            "expired. Run this once in a terminal: "
-            "`python garmin_mcp.py login` "
-            f"(original error: {e})"
+            "Garmin login failed - the saved login is missing or expired. "
+            f"{_RELOGIN_HINT} Original error: {e}"
         ) from e
     _client = client
     log.info("Garmin client authenticated (token cache: %s)", TOKEN_STORE)
     return client
+
+
+# ---------------------------------------------------------------------------
+# Beginner-friendly login: a local browser page instead of a terminal
+# ---------------------------------------------------------------------------
+#
+# `garmin_login` starts a tiny HTTP server bound to 127.0.0.1 on a random
+# port and opens it in the default browser. The URL carries a random token,
+# so other local pages cannot drive it. Credentials and the MFA code are
+# typed into that page — they never pass through the chat — and the
+# password is dropped from memory once Garmin accepts it. The server shuts
+# itself down after a successful login or after _LOGIN_TIMEOUT_S.
+
+_LOGIN_TIMEOUT_S = 600
+_MFA_TIMEOUT_S = 300
+
+_TEXTS = {
+    "de": {
+        "title": "Garmin-Anmeldung für Claude",
+        "intro": "Melde dich mit deinem Garmin-Connect-Konto an. Das Passwort "
+                 "wird nur an Garmin gesendet und nirgends gespeichert.",
+        "email": "E-Mail",
+        "password": "Passwort",
+        "login": "Anmelden",
+        "working": "Anmeldung läuft … bitte warten.",
+        "mfa_intro": "Garmin hat dir einen Bestätigungscode geschickt "
+                     "(E-Mail oder Authenticator-App). Gib ihn hier ein:",
+        "mfa": "Code",
+        "confirm": "Bestätigen",
+        "ok": "Fertig! Du bist angemeldet. Du kannst dieses Fenster schließen "
+              "und in Claude weiterchatten.",
+        "error": "Das hat nicht geklappt:",
+        "retry": "Nochmal versuchen",
+        "expired": "Diese Anmeldeseite ist abgelaufen. Bitte Claude, dich "
+                   "erneut bei Garmin anzumelden.",
+    },
+    "en": {
+        "title": "Garmin login for Claude",
+        "intro": "Sign in with your Garmin Connect account. The password is "
+                 "only sent to Garmin and never stored.",
+        "email": "Email",
+        "password": "Password",
+        "login": "Sign in",
+        "working": "Signing in … please wait.",
+        "mfa_intro": "Garmin sent you a verification code (email or "
+                     "authenticator app). Enter it here:",
+        "mfa": "Code",
+        "confirm": "Confirm",
+        "ok": "Done! You are signed in. You can close this window and "
+              "continue chatting in Claude.",
+        "error": "That did not work:",
+        "retry": "Try again",
+        "expired": "This login page has expired. Ask Claude to log you in "
+                   "to Garmin again.",
+    },
+}
+
+
+class _LoginSession:
+    """State of one browser login attempt."""
+
+    def __init__(self) -> None:
+        self.token = secrets.token_urlsafe(16)
+        self.state = "form"  # form | working | need_mfa | ok | error | expired
+        self.message = ""
+        self.email = os.environ.get("GARMIN_EMAIL", "")
+        self.mfa_event = threading.Event()
+        self.mfa_code: str | None = None
+        self.server: ThreadingHTTPServer | None = None
+        self.url = ""
+        self.started = time.monotonic()
+
+    def shutdown_later(self, delay: float) -> None:
+        def _stop() -> None:
+            time.sleep(delay)
+            if self.server is not None:
+                self.server.shutdown()
+                self.server.server_close()
+        threading.Thread(target=_stop, daemon=True).start()
+
+
+_login_lock = threading.Lock()
+_login_session: _LoginSession | None = None
+
+
+def _friendly_login_error(e: Exception) -> str:
+    name = type(e).__name__
+    if name in _AUTH_ERROR_NAMES:
+        return ("Garmin rejected the email/password (or the MFA code). "
+                "Please check them and try again.")
+    if name == "GarminConnectTooManyRequestsError":
+        return ("Garmin is rate-limiting logins right now. Wait 10-15 "
+                "minutes, then try again.")
+    if name == "GarminConnectConnectionError":
+        return f"Could not reach Garmin. Check your internet connection. ({e})"
+    return f"{name}: {e}"
+
+
+def _run_browser_login(sess: _LoginSession, email: str, password: str) -> None:
+    """Perform the Garmin SSO login in a worker thread."""
+    global _client
+    from garminconnect import Garmin  # lazy import
+
+    def _prompt_mfa() -> str:
+        sess.state = "need_mfa"
+        if not sess.mfa_event.wait(_MFA_TIMEOUT_S):
+            raise RuntimeError("No MFA code entered within 5 minutes.")
+        sess.mfa_event.clear()
+        sess.state = "working"
+        return (sess.mfa_code or "").strip()
+
+    try:
+        client = Garmin(email=email, password=password, prompt_mfa=_prompt_mfa)
+        password = ""
+        # No tokenstore: force a fresh SSO login (old tokens may be dead).
+        client.login()
+        client.client.dump(TOKEN_STORE)
+        os.environ["GARMIN_EMAIL"] = email
+        _client = client
+        sess.state = "ok"
+        log.info("Browser login succeeded; tokens saved in %s", TOKEN_STORE)
+        sess.shutdown_later(15)
+    except Exception as e:  # noqa: BLE001 - shown to the user
+        log.warning("Browser login failed: %s", type(e).__name__)
+        sess.message = _friendly_login_error(e)
+        sess.state = "error"
+
+
+def _render_page(sess: _LoginSession, lang: str) -> str:
+    t = _TEXTS[lang]
+    esc = html.escape
+    base = f"/{sess.token}"
+    if sess.state in ("form", "error"):
+        err = ""
+        if sess.state == "error":
+            err = f'<p class="err">{esc(t["error"])} {esc(sess.message)}</p>'
+        body = f"""{err}<p>{esc(t["intro"])}</p>
+<form method="post" action="{base}/login">
+<label>{esc(t["email"])}<input name="email" type="email" required autocomplete="username" value="{esc(sess.email)}"></label>
+<label>{esc(t["password"])}<input name="password" type="password" required autocomplete="current-password"></label>
+<button>{esc(t["login" if sess.state == "form" else "retry"])}</button></form>"""
+        refresh = ""
+    elif sess.state == "need_mfa":
+        body = f"""<p>{esc(t["mfa_intro"])}</p>
+<form method="post" action="{base}/mfa">
+<label>{esc(t["mfa"])}<input name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus></label>
+<button>{esc(t["confirm"])}</button></form>"""
+        refresh = ""
+    elif sess.state == "working":
+        body = f'<p class="spin">{esc(t["working"])}</p>'
+        refresh = f'<meta http-equiv="refresh" content="2;url={base}/">'
+    elif sess.state == "ok":
+        body = f'<p class="ok">✅ {esc(t["ok"])}</p>'
+        refresh = ""
+    else:
+        body = f'<p class="err">{esc(t["expired"])}</p>'
+        refresh = ""
+    return f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">{refresh}
+<title>{esc(t["title"])}</title><style>
+body{{font-family:system-ui,sans-serif;background:#f4f5f7;margin:0;display:flex;justify-content:center;padding:48px 16px;color:#1d2330}}
+main{{background:#fff;max-width:420px;width:100%;padding:28px 32px;border-radius:12px;box-shadow:0 2px 12px #0001}}
+h1{{font-size:1.3rem;margin:0 0 12px}} label{{display:block;margin:14px 0 4px;font-weight:600}}
+input{{display:block;width:100%;box-sizing:border-box;margin-top:6px;padding:10px;border:1px solid #c5cad3;border-radius:8px;font-size:1rem}}
+button{{margin-top:20px;width:100%;padding:12px;border:0;border-radius:8px;background:#0b6bcb;color:#fff;font-size:1rem;cursor:pointer}}
+.err{{color:#b42318}} .ok{{color:#067647;font-weight:600}}</style></head>
+<body><main><h1>{esc(t["title"])}</h1>{body}</main></body></html>"""
+
+
+def _make_handler(sess: _LoginSession) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:  # keep stderr quiet
+            pass
+
+        def _lang(self) -> str:
+            accept = (self.headers.get("Accept-Language") or "").lower()
+            return "de" if accept.startswith("de") else "en"
+
+        def _authorized(self) -> str | None:
+            prefix = f"/{sess.token}"
+            if not self.path.startswith(prefix):
+                self.send_error(404)
+                return None
+            if time.monotonic() - sess.started > _LOGIN_TIMEOUT_S and sess.state != "ok":
+                sess.state = "expired"
+            return self.path[len(prefix):] or "/"
+
+        def _send_page(self) -> None:
+            data = _render_page(sess, self._lang()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _redirect(self) -> None:
+            self.send_response(303)
+            self.send_header("Location", f"/{sess.token}/")
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self._authorized() is not None:
+                self._send_page()
+
+        def do_POST(self) -> None:  # noqa: N802
+            sub = self._authorized()
+            if sub is None:
+                return
+            length = min(int(self.headers.get("Content-Length") or 0), 10_000)
+            form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+            field = lambda k: (form.get(k) or [""])[0]  # noqa: E731
+            if sub == "/login" and sess.state in ("form", "error"):
+                email, password = field("email").strip(), field("password")
+                if email and password:
+                    sess.email = email
+                    sess.state = "working"
+                    threading.Thread(
+                        target=_run_browser_login, args=(sess, email, password),
+                        daemon=True,
+                    ).start()
+                    time.sleep(1.5)  # most logins without MFA finish quickly
+            elif sub == "/mfa" and sess.state == "need_mfa":
+                sess.mfa_code = field("code")
+                sess.state = "working"
+                sess.mfa_event.set()
+                time.sleep(1.5)
+            self._redirect()
+
+    return Handler
+
+
+def _start_login_session() -> _LoginSession:
+    global _login_session
+    with _login_lock:
+        old = _login_session
+        if old is not None and old.server is not None and old.state != "ok":
+            old.state = "expired"
+            old.shutdown_later(0)
+        sess = _LoginSession()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(sess))
+        sess.server = server
+        sess.url = f"http://127.0.0.1:{server.server_address[1]}/{sess.token}/"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        _login_session = sess
+
+        def _expire() -> None:
+            time.sleep(_LOGIN_TIMEOUT_S)
+            if sess.state != "ok":
+                sess.state = "expired"
+                sess.shutdown_later(0)
+        threading.Thread(target=_expire, daemon=True).start()
+        return sess
+
+
+@mcp.tool()
+def garmin_login() -> dict[str, Any]:
+    """Log the user in to Garmin Connect via a login page in their browser.
+
+    Call this when:
+      - the user says they want to connect / log in / sign in to Garmin,
+      - any Garmin tool fails with a login, token or authentication error,
+      - `garmin_status` reports logged_in = false.
+
+    It opens a local page (http://127.0.0.1/...) in the default browser
+    where the user types email, password and — if enabled — the MFA code.
+    NEVER ask the user to type their Garmin password or MFA code into the
+    chat; always point them to the browser page instead.
+
+    The tool returns immediately. Tell the user to finish the login in the
+    browser window (or open the returned `login_url` themselves if no
+    window appeared), then call `garmin_status` to confirm it worked.
+    """
+    sess = _start_login_session()
+    opened = False
+    try:
+        opened = webbrowser.open(sess.url)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Could not open browser: %s", e)
+    return {
+        "status": "login_page_opened" if opened else "open_this_link",
+        "login_url": sess.url,
+        "expires_in_minutes": _LOGIN_TIMEOUT_S // 60,
+        "next_step": (
+            "Ask the user to sign in on the browser page that just opened "
+            "(if none opened, give them login_url to click). Afterwards call "
+            "garmin_status to confirm. Do not ask for the password in chat."
+        ),
+    }
+
+
+@mcp.tool()
+def garmin_status() -> dict[str, Any]:
+    """Check whether the Garmin connection works, and what to do if not.
+
+    Use this first when the user is new, asks whether Garmin is connected,
+    or after `garmin_login` to confirm the browser login finished. Returns
+    `logged_in`, the account name when available, and a `next_step` hint.
+    """
+    global _client
+    sess = _login_session
+    if sess is not None and sess.state in ("working", "need_mfa", "form"):
+        return {
+            "logged_in": False,
+            "login_in_progress": True,
+            "login_step": {
+                "form": "waiting for the user to enter email and password",
+                "working": "talking to Garmin",
+                "need_mfa": "waiting for the user to enter the MFA code",
+            }[sess.state],
+            "login_url": sess.url,
+            "next_step": "Ask the user to finish the login in the browser, "
+                         "then call garmin_status again.",
+        }
+    try:
+        client = _get_client()
+        name = _safe(lambda: client.get_full_name())
+    except Exception as e:  # noqa: BLE001
+        _client = None
+        out: dict[str, Any] = {
+            "logged_in": False,
+            "reason": str(e),
+            "next_step": "Call garmin_login to open the browser login page.",
+        }
+        if sess is not None and sess.state == "error":
+            out["last_login_error"] = sess.message
+        return out
+    return {
+        "logged_in": True,
+        "account_name": name,
+        "token_cache": TOKEN_STORE,
+        "next_step": (
+            "Connected. Suggest a first question, e.g. 'How is my recovery "
+            "today?', 'Summarize my last 7 days of training' or 'Show my "
+            "activities since <date>'."
+        ),
+    }
 
 
 def _safe(fn: Callable[[], Any], default: Any = None) -> Any:
@@ -2439,6 +2791,139 @@ def _safe_section(fn: Callable[[], Any]) -> Any:
         return fn()
     except Exception as e:
         return {"error": f"{type(e).__name__}: {e}"}
+
+
+# ---------------------------------------------------------------------------
+# Ready-made prompts (shown in Claude Desktop under "+" -> garmin)
+# ---------------------------------------------------------------------------
+#
+# Beginners often don't know what to ask. These prompts are one-click
+# starting points. GARMIN_LANGUAGE (e.g. "Deutsch", "English") sets the
+# answer language; without it Claude answers in the user's language.
+
+def _lang_line() -> str:
+    lang = (os.environ.get("GARMIN_LANGUAGE") or "").strip()
+    if lang:
+        return f"Answer in {lang}."
+    return "Answer in the language I normally use with you."
+
+
+def _parse_user_date(text: str) -> date | None:
+    text = (text or "").strip()
+    for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d.%m.%y", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+@mcp.prompt(
+    name="getting_started",
+    title="Getting started / Erste Schritte",
+    description="Check the Garmin connection and get a short overview of what you can ask.",
+)
+def prompt_getting_started() -> str:
+    return (
+        "I'm new to the Garmin connector. First call garmin_status. If I'm "
+        "not logged in, call garmin_login and guide me through the browser "
+        "login (never ask me for my password in the chat). Once connected, "
+        "give me a 5-line overview of my current state (recovery, recent "
+        "training, fitness) and list 5 example questions I could ask you "
+        f"about my own data. Keep it short and beginner-friendly. {_lang_line()}"
+    )
+
+
+@mcp.prompt(
+    name="recovery_today",
+    title="Recovery today / Erholung heute",
+    description="Should I train hard, easy or rest today? Based on HRV, sleep, Body Battery and load.",
+)
+def prompt_recovery_today() -> str:
+    return (
+        "Use get_recovery and get_training_load. Tell me in plain words how "
+        "recovered I am today and whether I should train hard, easy or rest. "
+        "Give one concrete session suggestion and explain the 2-3 numbers "
+        f"that drove the decision. {_lang_line()}"
+    )
+
+
+@mcp.prompt(
+    name="weekly_review",
+    title="Weekly review / Wochenrückblick",
+    description="Summary of the last 7 days: sessions, volume, load, and a tip for next week.",
+)
+def prompt_weekly_review() -> str:
+    return (
+        "Use get_activities(days=7), get_recent_load(days=28) and "
+        "get_recovery. Give me a weekly review: a table of my sessions "
+        "(date, sport, duration, distance, avg HR, training load), totals "
+        "per sport, how this week compares to my 4-week average, and one "
+        f"clear recommendation for next week. {_lang_line()}"
+    )
+
+
+@mcp.prompt(
+    name="activities_since",
+    title="Activities since date / Aktivitäten seit Datum",
+    description="List all activities from a start date (e.g. 1.12.2025) until today.",
+)
+def prompt_activities_since(start_date: str) -> str:
+    start = _parse_user_date(start_date)
+    if start is None:
+        return (
+            f"I wanted my Garmin activities since '{start_date}', but that is "
+            "not a valid date. Ask me for the date again (format DD.MM.YYYY). "
+            f"{_lang_line()}"
+        )
+    days = (date.today() - start).days + 1
+    if days < 1:
+        return (
+            f"I asked for activities since {start.isoformat()}, which is in "
+            f"the future. Tell me that and ask for another date. {_lang_line()}"
+        )
+    return (
+        f"Call get_activities(days={days}) and keep only activities on or "
+        f"after {start.isoformat()}. Show them newest first in a table (date, "
+        "sport, duration min, distance km, avg/max HR, pace or power, "
+        "training load), omitting columns that are empty for all rows. Then "
+        "summarize count, total time and distance per sport, total training "
+        "load, and 2-3 notable points. Finally ask whether I want a deeper "
+        f"analysis of a single activity. {_lang_line()}"
+    )
+
+
+@mcp.prompt(
+    name="last_activity",
+    title="Analyze last activity / Letzte Aktivität analysieren",
+    description="Detailed analysis of your most recent workout.",
+)
+def prompt_last_activity() -> str:
+    return (
+        "Call get_activities(days=14) and take the most recent activity. "
+        "Then call the matching deep-dive tool for its sport "
+        "(get_running_dynamics, get_bike_session, get_swim_session, "
+        "get_strength_session, get_mindfulness_session or "
+        "get_intervals_session) and get_activity_zones. Explain how the "
+        "session went, what was good, what to improve, and how it fits my "
+        f"recent training. {_lang_line()}"
+    )
+
+
+@mcp.prompt(
+    name="training_plan",
+    title="Training plan / Trainingsplan",
+    description="Build a week-by-week plan for a goal, based on your current fitness.",
+)
+def prompt_training_plan(goal: str, weeks: str = "8") -> str:
+    return (
+        f"My goal: {goal}. Time available: {weeks} weeks. Use "
+        "get_full_snapshot to understand my current fitness, volume and "
+        "recovery. Build a realistic week-by-week plan starting from my "
+        "actual current volume (no big jumps), with sessions per day, "
+        "intensity guidance (HR zones or pace from my data) and a deload "
+        f"week where sensible. {_lang_line()}"
+    )
 
 
 # ---------------------------------------------------------------------------

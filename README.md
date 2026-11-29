@@ -15,9 +15,50 @@ Once installed, you can ask things like:
 >
 > *"I've got an Achilles flare-up and only my stationary bike. Based on my recent load, structure a recovery week that doesn't kill my fitness."*
 
-Claude reaches for the 8 tools the connector exposes (recovery, fitness, load, activities, running dynamics, training load, stress, personal records) and answers using your actual numbers.
+Claude reaches for the 28 tools the connector exposes (recovery, fitness, load, activities, per-sport session deep-dives, training plans, goals, gear and more) and answers using your actual numbers.
+
+> 🇩🇪 **Deutsch?** Kurze Anleitung für Einsteiger: [SCHNELLSTART.md](SCHNELLSTART.md)
 
 > 💡 **First-time setup tip** — after install, paste the [Custom Instructions snippet](#getting-the-most-out-of-the-connector) into Claude Desktop **once**. With it set, even casual questions like *"how do I recover this week?"* will automatically pull your real data instead of giving generic advice. Without it, you need to anchor each question to your data (e.g. *"based on my..."*, *"looking at my..."*).
+
+---
+
+## Easiest install: one-click extension (recommended for beginners)
+
+No PowerShell, no Python setup, no config files.
+
+1. Install [Claude Desktop](https://claude.ai/download) and sign in.
+2. Download **`garmin.mcpb`** from the **[Releases](https://github.com/FaraZurvan/claude-garmin/releases)** page.
+3. **Double-click** `garmin.mcpb` (or drag it into Claude Desktop → *Settings → Extensions*) and click **Install**. The email and language fields are optional.
+4. In a new chat, write: *"Connect me to Garmin"*. A login page opens in your browser — enter your Garmin email, password and (if you use it) the MFA code **there**, never in the chat. The password goes only to Garmin and is not stored.
+5. Click **+ → garmin** in the chat box and pick a ready-made prompt, e.g. **Getting started**, **Recovery today** or **Weekly review**.
+
+> The extension uses Claude Desktop's Python runtime (`uv`), which downloads Python and the dependencies on first start — the first start can take a minute. If Claude Desktop reports that `uv` is missing, install it once with `winget install astral-sh.uv` and restart Claude Desktop.
+
+To build the bundle yourself: `.\build_mcpb.ps1` (needs Node.js) → `dist\garmin.mcpb`.
+
+---
+
+## Ready-made prompts
+
+In Claude Desktop click **+** in the chat box → **garmin**:
+
+| Prompt | What it does |
+|---|---|
+| **Getting started** | checks the connection, logs you in if needed, short overview + example questions |
+| **Recovery today** | hard, easy or rest today — based on HRV, sleep, Body Battery and load |
+| **Weekly review** | table of the last 7 days, totals per sport, comparison with your 4-week average |
+| **Activities since date** | all activities from a date (e.g. `1.12.2025`) until today |
+| **Analyze last activity** | deep-dive into your most recent workout |
+| **Training plan** | week-by-week plan for a goal, starting from your current volume |
+
+Set the optional **language** field (extension settings) or `GARMIN_LANGUAGE=Deutsch` in `.env` to fix the answer language.
+
+---
+
+## Logging in again (tokens expired)
+
+Garmin logins last for months, but eventually expire. You don't need the terminal for that any more: just tell Claude *"log me in to Garmin again"*. The `garmin_login` tool opens a local login page (served on `127.0.0.1` only, with a random one-time URL) and `garmin_status` confirms it worked. Terminal alternative: `python garmin_mcp.py login`.
 
 ---
 
@@ -36,7 +77,7 @@ In short: if you don't open Claude Desktop, nothing is running.
 
 ## Quick install (automated script)
 
-1. Download the zip from the **[Releases](https://github.com/Jack-Abyss/claude-garmin/releases)** page (or `git clone`) and extract it wherever you like.
+1. Download the zip from the **[Releases](https://github.com/FaraZurvan/claude-garmin/releases)** page (or `git clone`) and extract it wherever you like.
 2. **Double-click `install.bat`**.
 3. The script will:
    - Install Python 3.12 if missing (via winget)
@@ -102,7 +143,7 @@ If you have `git`:
 
 ```powershell
 cd $HOME\Desktop
-git clone https://github.com/Jack-Abyss/claude-garmin.git
+git clone https://github.com/FaraZurvan/claude-garmin.git
 cd claude-garmin
 ```
 
@@ -178,7 +219,7 @@ You'll be asked for your Garmin password (input is hidden). If you have **MFA en
 
 ### 7. (Optional but recommended) Verify the data flow
 
-Before wiring up Claude Desktop, run a direct test that calls all 8 tools and prints the JSON they return:
+Before wiring up Claude Desktop, run a direct test that calls the main tools and prints the JSON they return:
 
 ```powershell
 python test_tools.py
@@ -227,7 +268,7 @@ Get-Content $cfg
 
 1. Open Claude Desktop from the Start menu.
 2. Start a new chat.
-3. Look under **Connectors** (or **Tools**, depending on UI version) — you should see **8 tools** under **garmin**.
+3. Look under **Connectors** (or **Tools**, depending on UI version) — you should see the **garmin** tools (28).
 4. Type a test question:
 
    > How's my recovery today?
@@ -250,6 +291,15 @@ Claude calls them automatically as needed — you don't have to memorize them, b
 | `get_training_load` | acute / chronic load, ACWR ratio, base/tempo/threshold/anaerobic breakdown |
 | `get_stress_data(days=7)` | daily stress (rest/low/medium/high minutes) |
 | `get_personal_records` | PRs by sport (best times across distances, longest, power records) |
+| `get_full_snapshot` | everything important in one call (for holistic analyses) |
+| `get_activity_zones(activity_id)` | time in HR / power zones for one activity |
+| `get_bike_session` / `get_swim_session` / `get_strength_session` / `get_mindfulness_session` / `get_intervals_session` | per-sport deep-dive for one activity |
+| `get_endurance_score`, `get_lactate_threshold`, `get_running_tolerance` | advanced fitness markers |
+| `get_workout_library`, `get_workout_detail`, `get_training_calendar` | saved workouts and calendar |
+| `get_training_plans_list`, `get_training_plan_detail` | Garmin Coach / training plans |
+| `get_goals`, `get_progress_summary`, `get_gear` | goals, progress over time, shoes/bikes |
+| `garmin_status` | is the connection working? what to do next |
+| `garmin_login` | opens the browser login page (no terminal, password never in chat) |
 
 ---
 
@@ -297,7 +347,7 @@ Adapt the persona and constraints (current injuries, target races, time availabl
 
 ### Why this matters
 
-The connector exposes 8 tools that are individually cheap to call (~0.5-3s each). The cost of *not* using them is generic advice that ignores your fitness reality — exactly what you wanted to escape by installing this in the first place.
+The connector exposes 28 tools that are individually cheap to call (~0.5-3s each). The cost of *not* using them is generic advice that ignores your fitness reality — exactly what you wanted to escape by installing this in the first place.
 
 ---
 
@@ -320,7 +370,7 @@ The connector exposes 8 tools that are individually cheap to call (~0.5-3s each)
 - If something is wrong: `.\install.bat -Reconfigure` redoes the setup.
 
 **"Garmin login failed... cached tokens are missing or expired"**
-- Run `python garmin_mcp.py login` again from PowerShell. Tokens expire every few months or if Garmin invalidates the session.
+- Tell Claude *"log me in to Garmin again"* — it opens the browser login page. (Terminal alternative: `python garmin_mcp.py login`.) Tokens expire every few months or if Garmin invalidates the session.
 
 **Lots of `null` values in `get_recovery` / `get_training_load`**
 - Advanced metrics (training readiness, HRV, training load, body battery) require compatible devices: Forerunner 255 / 265 / 955 / 965, Fenix 6 Pro+, Venu 2+, Epix, etc. Older devices don't compute them, so Garmin simply doesn't have the data — the connector returns `null` faithfully.

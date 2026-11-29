@@ -14,3 +14,6 @@ __pycache__/
 # Local scan/test scratch files
 _scan_*.py
 _scan_*.ps1
+
+# Built extension bundles
+dist/

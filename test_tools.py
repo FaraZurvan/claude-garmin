@@ -1,5 +1,5 @@
 """
-Standalone smoke test: calls all 8 MCP tools and prints their output.
+Standalone smoke test: calls the main MCP tools and prints their output.
 
 Bypasses the MCP protocol and invokes the Python functions directly.
 Useful to verify that the Garmin login works and real data is flowing
